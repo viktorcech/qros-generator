@@ -5,16 +5,12 @@ QROS Generator - Generátor kazetových obrazov pre QROS/EMO
 Konvertuje binárne spustiteľné súbory Atari 8-bit (XEX/COM/OBX)
 na kazetové obrazy CAS a WAV pre turbo systém QROS/EMO.
 
-Verzia 0.6 — kontrola CAS prijíma aj pásky z iných generátorov.
+Verzia 0.8 — medzery medzi blokmi 39 alebo 2 ms (hra_6595_2ms.cas).
 
 QROS systém & SW: Ing. Matúš Žúbor
 QROS HW oživenie (2025): Aleister
 QROS Generator: W1K
 Referenčný kód: Turgen System (baktra)
-
-Použitie:
-    python qros_generator-v0.6.py                 → grafické rozhranie
-    python qros_generator-v0.6.py hra.xex --wav   → príkazový riadok
 """
 
 import os
@@ -22,7 +18,6 @@ import sys
 import array
 import struct
 import wave
-import argparse
 import threading
 import unicodedata
 
@@ -30,11 +25,11 @@ try:
     import tkinter as tk
     from tkinter import ttk, filedialog, messagebox
     HAVE_TK = True
-except ImportError:                     # headless systém — funguje aspoň CLI
+except ImportError:
     HAVE_TK = False
 
 APP_NAME = "QROS Generator"
-APP_VERSION = "0.6"
+APP_VERSION = "0.8"
 
 
 # =============================================================================
@@ -68,6 +63,7 @@ POKEY_EXACT_9600_NTSC = round(pokey_baud(POKEY_AUDF_9600, POKEY_CLOCK_NTSC)) # 9
 # Empiricky overené hodnoty pre CAS baud chunk
 QROS_BAUD_6595 = 6595           # empiricky funguje s PAL Atari
 QROS_BAUD_9600 = 9600           # štandardná hodnota
+QROS_BAUD_9638 = round(pokey_baud(85))   # delič 85: QROSCOPY a EMKA
 QROS_DEFAULT_BAUD = QROS_BAUD_6595
 
 # Zoznam ponúkaných rýchlostí: (hodnota, popis)
@@ -78,6 +74,7 @@ QROS_BAUD_CHOICES = [
     (QROS_BAUD_9600, "štandardná hodnota"),
     (POKEY_EXACT_9600_PAL, "presný POKEY delič 86 (PAL)"),
     (POKEY_EXACT_9600_NTSC, "presný POKEY delič 86 (NTSC)"),
+    (QROS_BAUD_9638, "presný POKEY delič 85 (PAL)"),
 ]
 
 QROS_BLOCK_SIZE = 128           # počet dátových bajtov v bloku
@@ -103,8 +100,13 @@ QROS_BLOCK_NAMES = {
 QROS_IRG_HEADER = 1258          # pred prvým záznamom na páske
 QROS_IRG_HEADER_REPEAT = 39     # pred opakovaním hlavičky
 QROS_IRG_DATA = 39              # pred dátovými blokmi
-QROS_IRG_MIN = 6                # kontrola cudzích pások: loader rozozná ticho
-QROS_IRG_MAX = 5000             # od 5,1 ms a na blok čaká najviac 5,8 s
+QROS_IRG_MIN = 2                # kontrola cudzích pások: loader rozozná medzeru
+QROS_IRG_MAX = 5000             # od 2 ms a na blok čaká najviac 5,8 s
+
+# Páska s medzerami 2 ms: stavba ako z QROSCOPY.XEX (../kopirak)
+FAST_IRG_HEADER = 2080          # úvodný tón
+FAST_IRG_DATA = 2               # medzi všetkými blokmi
+FAST_IRG_INIT = 560             # po úplnom bloku s INIT, kým program dobehne
 
 # Index hlavičkového bloku (v šablóne pevne 0x0001), dáta začínajú od 2
 QROS_HEADER_INDEX = 1
@@ -392,18 +394,18 @@ def pokey_divisor(baudrate, clock=POKEY_CLOCK_PAL):
 def load_boot_loader(path=None):
     """
     Načíta preložený loader (qrosload.bin) spolu s jeho boot hlavičkou.
-    Hľadá ho vedľa skriptu, potom o adresár vyššie (koreň projektu
-    qros-loader, kde ho vytvára build.py), ak nie je zadaná cesta.
+    Hľadá ho vedľa skriptu, potom v ../loader (tam ho vytvára build.py),
+    ak nie je zadaná cesta.
     """
     if path is None:
         here = os.path.dirname(os.path.abspath(__file__))
-        for d in (here, os.path.dirname(here)):
+        for d in (here, os.path.join(os.path.dirname(here), 'loader')):
             path = os.path.join(d, BOOT_LOADER_FILE)
             if os.path.isfile(path):
                 break
     if not os.path.isfile(path):
         raise FileNotFoundError(
-            f"Chýba {os.path.basename(path)} — preložte loader (qros-loader): "
+            f"Chýba {os.path.basename(path)} — preložte loader (../loader): "
             f"mads qrosload.asm -d:BOOT=1 -d:LOADADR=$0700 -d:DIVISOR=127 -o:{BOOT_LOADER_FILE}")
     with open(path, 'rb') as f:
         blob = bytearray(f.read())
@@ -486,14 +488,6 @@ def is_boot_record(block):
 # Tvorba QROS blokov
 # =============================================================================
 
-def make_qros_blank_block():
-    """Vytvorí nastavovací blok (index 0, typ $FF, všetky dátové bajty $FF)."""
-    block = bytearray([0x00, 0x00, QROS_BLOCK_BLANK])
-    block += b'\xFF' * QROS_BLOCK_SIZE
-    block.append(sio_checksum(block))
-    return block
-
-
 def make_qros_header(name):
     """
     Vytvorí hlavičkový blok QROS (132 bajtov).
@@ -508,6 +502,20 @@ def make_qros_header(name):
 
     # Prepočítanie SIO checksumu (posledný bajt)
     header[-1] = sio_checksum(header[:-1])
+    return header
+
+
+def make_fast_header(name):
+    """
+    Hlavička pásky s medzerami 2 ms ako z QROSCOPY: 5 núl, názov, 0x9B a nuly.
+    Názov je na rovnakom mieste (0x08), len sa nedopĺňa medzerami.
+    """
+    text = to_atascii(name)[0].rstrip(b' ')
+    header = bytearray([0x00, QROS_HEADER_INDEX, QROS_BLOCK_HEADER])
+    header += bytes(QROS_NAME_OFFSET - len(header)) + text
+    header.append(QROS_NAME_EOL)
+    header += bytes(QROS_RECORD_SIZE - 1 - len(header))
+    header.append(sio_checksum(header))
     return header
 
 
@@ -554,21 +562,60 @@ def make_qros_data_block(block_index, data, block_type=QROS_BLOCK_COMPLETE):
 # Sekvencia záznamov — spoločný zdroj pravdy pre CAS aj WAV
 # =============================================================================
 
-def iter_qros_records(raw_data, name, leading_blank=False):
+def fast_init_blocks(raw_data):
+    """
+    Poradia (od 0) úplných blokov, v ktorých končí segment zasahujúci do
+    INITAD ($02E2-$02E3). Loader po nich spúšťa INIT, preto je za nimi
+    dlhšia pauza. Po neúplnom bloku netreba, tam ide hneď koncový blok.
+    """
+    total = len(raw_data)
+    blocks = set()
+    pos = 0
+    while pos + 4 <= total:
+        start, end = struct.unpack_from('<HH', raw_data, pos)
+        if start == 0xFFFF:
+            pos += 2
+            continue
+        pos += 4 + max(end - start, 0) + 1
+        if start <= 0x02E3 and end >= 0x02E2 and pos <= total:
+            blocks.add((pos - 1) // QROS_BLOCK_SIZE)
+    return {b for b in blocks if (b + 1) * QROS_BLOCK_SIZE <= total}
+
+
+def iter_fast_records(raw_data, name):
+    """Sekvencia pásky s medzerami 2 ms ako (blok, irg_ms, druh)."""
+    header = make_fast_header(name)
+    yield header, FAST_IRG_HEADER, 'header'
+    yield header, FAST_IRG_DATA, 'header'
+
+    init_blocks = fast_init_blocks(raw_data)
+    index = QROS_FIRST_DATA_INDEX
+    irg = FAST_IRG_DATA
+    for number, pos in enumerate(range(0, len(raw_data), QROS_BLOCK_SIZE)):
+        chunk = raw_data[pos:pos + QROS_BLOCK_SIZE]
+        full = len(chunk) == QROS_BLOCK_SIZE
+        yield (make_qros_data_block(
+            index, chunk, QROS_BLOCK_COMPLETE if full else QROS_BLOCK_PARTIAL),
+            irg, 'data')
+        irg = FAST_IRG_INIT if number in init_blocks else FAST_IRG_DATA
+        index += 1
+
+    yield make_qros_data_block(index, b'', QROS_BLOCK_EOF), irg, 'eof'
+
+
+def iter_qros_records(raw_data, name, fast=False):
     """
     Generuje celú kazetovú sekvenciu ako (blok, irg_ms, druh).
 
-    Poradie: [nastavovací blok] → hlavička → hlavička → dáta… → EOF.
+    Poradie: hlavička → hlavička → dáta… → EOF.
     Túto funkciu používa CAS aj WAV cesta, takže sa nemôžu rozísť.
     """
-    irg = QROS_IRG_HEADER
-
-    if leading_blank:
-        yield make_qros_blank_block(), irg, 'blank'
-        irg = QROS_IRG_HEADER_REPEAT
+    if fast:
+        yield from iter_fast_records(raw_data, name)
+        return
 
     header = make_qros_header(name)
-    yield header, irg, 'header'
+    yield header, QROS_IRG_HEADER, 'header'
     yield header, QROS_IRG_HEADER_REPEAT, 'header'
 
     index = QROS_FIRST_DATA_INDEX
@@ -588,28 +635,26 @@ def iter_qros_records(raw_data, name, leading_blank=False):
     yield make_qros_data_block(index, b'', QROS_BLOCK_EOF), QROS_IRG_DATA, 'eof'
 
 
-def qros_plan(size, leading_blank=False):
+def qros_plan(size):
     """
     Vypočíta zloženie pásky bez toho, aby sa bloky naozaj vyrábali.
     Vracia slovník s počtami blokov a celkovým počtom záznamov.
     """
     complete = size // QROS_BLOCK_SIZE
     partial = 1 if size % QROS_BLOCK_SIZE else 0
-    records = 2 + complete + partial + 1 + (1 if leading_blank else 0)
+    records = 2 + complete + partial + 1
     return {
         'blocks_complete': complete,
         'blocks_partial': partial,
         'blocks_eof': 1,
         'blocks_header': 2,
-        'blocks_blank': 1 if leading_blank else 0,
         'records': records,
     }
 
 
-def qros_tape_duration(size, baudrate, leading_blank=False, tail_ms=0,
-                       boot_records=0):
+def qros_tape_duration(size, baudrate, tail_ms=0, boot_records=0):
     """Odhad dĺžky nahrávky v sekundách (IRG + prenos + koncové ticho)."""
-    records = qros_plan(size, leading_blank)['records']
+    records = qros_plan(size)['records']
     irg_ms = QROS_IRG_HEADER + QROS_IRG_HEADER_REPEAT * (records - 1)
     bits = records * QROS_RECORD_SIZE * QROS_FRAME_BITS
     seconds = (irg_ms + tail_ms) / 1000.0 + bits / float(baudrate)
@@ -619,6 +664,16 @@ def qros_tape_duration(size, baudrate, leading_blank=False, tail_ms=0,
         boot_bits = boot_records * QROS_RECORD_SIZE * QROS_FRAME_BITS
         seconds += boot_irg / 1000.0 + boot_bits / float(CAS_BOOT_BAUD)
     return seconds
+
+
+def fast_tape_duration(raw_data, baudrate, tail_ms=0):
+    """Dĺžka pásky s medzerami 2 ms v sekundách; závisí aj od počtu páuz po INIT."""
+    records = qros_plan(len(raw_data))['records']
+    pauses = len(fast_init_blocks(raw_data))
+    irg_ms = (FAST_IRG_HEADER + FAST_IRG_INIT * pauses
+              + FAST_IRG_DATA * (records - 1 - pauses))
+    bits = records * QROS_RECORD_SIZE * QROS_FRAME_BITS
+    return (irg_ms + tail_ms) / 1000.0 + bits / float(baudrate)
 
 
 def format_duration(seconds):
@@ -643,14 +698,15 @@ def format_size(num_bytes):
 # =============================================================================
 
 def build_cas(raw_data, name, baudrate=QROS_DEFAULT_BAUD,
-              leading_blank=False, progress=None, boot=False, loader=None):
+              progress=None, boot=False, loader=None, fast=False):
     """
     Zostaví CAS obraz zo surových bajtov súboru.
     `progress(hotovo, celkom)` sa volá po každom zázname (voliteľné).
     Pri boot=True sa pred QROS dáta vloží zavádzač v štandardných
     600-baud záznamoch, takže sa páska spustí sama (START pri zapnutí).
+    Pri fast=True má páska medzery 2 ms.
     """
-    plan = qros_plan(len(raw_data), leading_blank)
+    plan = qros_plan(len(raw_data))
     total = plan['records']
 
     cas = QROSCASWriter()
@@ -670,7 +726,7 @@ def build_cas(raw_data, name, baudrate=QROS_DEFAULT_BAUD,
     cas.add_baud(baudrate)
 
     for done, (block, irg, _kind) in enumerate(
-            iter_qros_records(raw_data, name, leading_blank), start=1):
+            iter_qros_records(raw_data, name, fast), start=1):
         cas.add_data(block, irg)
         if progress:
             progress(done, total)
@@ -682,15 +738,16 @@ def build_cas(raw_data, name, baudrate=QROS_DEFAULT_BAUD,
         'name': name,
         'cas_size': len(cas),
         'boot_records': len(boot_records),
-        'tape_duration_s': qros_tape_duration(
-            len(raw_data), baudrate, leading_blank,
+        'tape_duration_s': fast_tape_duration(raw_data, baudrate) if fast
+        else qros_tape_duration(
+            len(raw_data), baudrate,
             boot_records=len(boot_records)),
     })
     return cas, info
 
 
 def convert_xex_to_qros(xex, tape_name=None, baudrate=None,
-                        leading_blank=False, progress=None, boot=False):
+                        progress=None, boot=False, fast=False):
     """
     Konvertuje XEX súbor do QROS/EMO CAS formátu.
     QROS nahráva surové dáta súboru (nie parsované XEX segmenty).
@@ -699,7 +756,7 @@ def convert_xex_to_qros(xex, tape_name=None, baudrate=None,
         baudrate = QROS_DEFAULT_BAUD
     name = tape_name or xex.default_tape_name()
     return build_cas(xex.get_raw_file_data(), name, baudrate,
-                     leading_blank, progress, boot=boot)
+                     progress, boot=boot, fast=fast)
 
 
 # =============================================================================
@@ -793,8 +850,8 @@ def _samples_to_frames(samples):
 
 def write_qros_wav(filename, raw_data, name, baudrate=QROS_DEFAULT_BAUD,
                    sample_rate=WAV_SAMPLE_RATE, amplitude=WAV_AMPLITUDE,
-                   invert=False, leading_blank=False, tail_ms=WAV_TAIL_MS,
-                   progress=None):
+                   invert=False, tail_ms=WAV_TAIL_MS,
+                   progress=None, fast=False):
     """
     Zapíše WAV nahrávku priamo na disk, blok po bloku.
 
@@ -803,7 +860,7 @@ def write_qros_wav(filename, raw_data, name, baudrate=QROS_DEFAULT_BAUD,
     lebo obe cesty čítajú z iter_qros_records().
     """
     enc = ManchesterEncoder(baudrate, sample_rate, amplitude, invert)
-    plan = qros_plan(len(raw_data), leading_blank)
+    plan = qros_plan(len(raw_data))
     total = plan['records']
     n_samples = 0
 
@@ -813,7 +870,7 @@ def write_qros_wav(filename, raw_data, name, baudrate=QROS_DEFAULT_BAUD,
         wf.setframerate(sample_rate)
 
         for done, (block, irg, _kind) in enumerate(
-                iter_qros_records(raw_data, name, leading_blank), start=1):
+                iter_qros_records(raw_data, name, fast), start=1):
             gap = enc.silence(irg)
             signal = enc.encode_block(block)
             wf.writeframes(_samples_to_frames(gap))
@@ -843,7 +900,7 @@ def write_qros_wav(filename, raw_data, name, baudrate=QROS_DEFAULT_BAUD,
 
 def convert_qros_to_wav(xex, tape_name=None, baudrate=None, invert=False,
                         sample_rate=WAV_SAMPLE_RATE, amplitude=WAV_AMPLITUDE,
-                        leading_blank=False, tail_ms=WAV_TAIL_MS):
+                        tail_ms=WAV_TAIL_MS):
     """
     Vytvorí WAV vzorky v pamäti.
     Pre zápis na disk je úspornejšie write_qros_wav().
@@ -855,13 +912,13 @@ def convert_qros_to_wav(xex, tape_name=None, baudrate=None, invert=False,
 
     enc = ManchesterEncoder(baudrate, sample_rate, amplitude, invert)
     samples = array.array('h')
-    for block, irg, _kind in iter_qros_records(raw_data, name, leading_blank):
+    for block, irg, _kind in iter_qros_records(raw_data, name):
         samples.extend(enc.silence(irg))
         samples.extend(enc.encode_block(block))
     if tail_ms:
         samples.extend(enc.silence(tail_ms))
 
-    info = dict(qros_plan(len(raw_data), leading_blank))
+    info = dict(qros_plan(len(raw_data)))
     info.update({
         'data_size': len(raw_data),
         'baudrate': baudrate,
@@ -1168,23 +1225,34 @@ def verify_wav(filename, expected_raw, baudrate):
 
 
 # =============================================================================
-# Konverzná úloha (spoločná pre GUI aj CLI)
+# Konverzná úloha 
 # =============================================================================
+
+def default_output_path(input_path, baudrate, fast=False):
+    """
+    Predvolený názov CAS výstupu: názov vstupu + zvolená rýchlosť,
+    napr. hra.xex pri 6595 baud -> hra_6595.cas. WAV sa odvodí z CAS cesty,
+    takže rýchlosť nesie aj on. Páska s medzerami 2 ms má na
+    konci _2ms (hra_6595_2ms.cas), aby neprepísala obyčajnú.
+    """
+    suffix = f"_{FAST_IRG_DATA}ms" if fast else ""
+    return f"{os.path.splitext(input_path)[0]}_{int(baudrate)}{suffix}.cas"
+
 
 class ConversionOptions:
     """Nastavenia jednej konverzie."""
 
-    def __init__(self, baudrate=QROS_DEFAULT_BAUD, make_wav=False, wav_only=False,
+    def __init__(self, baudrate=QROS_DEFAULT_BAUD, make_wav=False,
                  sample_rate=WAV_SAMPLE_RATE, amplitude=WAV_AMPLITUDE,
-                 invert=False, leading_blank=False, verify=True,
-                 verify_wav_data=False, tape_name=None, boot=False):
+                 invert=False, verify=True,
+                 verify_wav_data=False, tape_name=None, boot=False,
+                 fast=False):
+        self.fast = fast
         self.baudrate = baudrate
-        self.make_wav = make_wav or wav_only
-        self.wav_only = wav_only
+        self.make_wav = make_wav
         self.sample_rate = sample_rate
         self.amplitude = amplitude
         self.invert = invert
-        self.leading_blank = leading_blank
         self.verify = verify
         self.verify_wav_data = verify_wav_data
         self.tape_name = tape_name
@@ -1214,37 +1282,31 @@ def convert_file(input_path, output_path, opts, log=print, progress=None):
 
     result = {'input': input_path, 'name': name}
 
-    if not opts.wav_only:
-        cas, info = convert_xex_to_qros(xex, name, opts.baudrate,
-                                        opts.leading_blank, progress,
-                                        boot=opts.boot)
-        cas.write(output_path)
-        result['cas_path'] = output_path
-        result['cas_size'] = len(cas)
-        result['info'] = info
-        boot_note = (f", zavádzač {info['boot_records']} zázn."
-                     if info.get('boot_records') else "")
-        log(f"CAS: {os.path.basename(output_path)} "
-            f"({format_size(len(cas))}, {info['records']} záznamov{boot_note}, "
-            f"~{format_duration(info['tape_duration_s'])})", 'ok')
+    cas, info = convert_xex_to_qros(xex, name, opts.baudrate,
+                                    progress, boot=opts.boot, fast=opts.fast)
+    cas.write(output_path)
+    result['cas_path'] = output_path
+    result['cas_size'] = len(cas)
+    result['info'] = info
+    boot_note = (f", zavádzač {info['boot_records']} zázn."
+                 if info.get('boot_records') else "")
+    log(f"CAS: {os.path.basename(output_path)} "
+        f"({format_size(len(cas))}, {info['records']} záznamov{boot_note}, "
+        f"~{format_duration(info['tape_duration_s'])})", 'ok')
 
-        if opts.verify:
-            ok, msgs = verify_cas(cas.chunks, raw, opts.baudrate)
-            for m in msgs:
-                log(f"  overenie CAS: {m}", 'ok' if ok else 'err')
-            result['cas_ok'] = ok
-    else:
-        result['info'] = dict(qros_plan(len(raw), opts.leading_blank))
-        result['info'].update({'data_size': len(raw), 'baudrate': opts.baudrate,
-                               'name': name})
+    if opts.verify:
+        ok, msgs = verify_cas(cas.chunks, raw, opts.baudrate)
+        for m in msgs:
+            log(f"  overenie CAS: {m}", 'ok' if ok else 'err')
+        result['cas_ok'] = ok
 
     if opts.make_wav:
         wav_path = os.path.splitext(output_path)[0] + ".wav"
         wav_info = write_qros_wav(
             wav_path, raw, name, baudrate=opts.baudrate,
             sample_rate=opts.sample_rate, amplitude=opts.amplitude,
-            invert=opts.invert, leading_blank=opts.leading_blank,
-            progress=progress)
+            invert=opts.invert,
+            progress=progress, fast=opts.fast)
         wav_size = os.path.getsize(wav_path)
         result['wav_path'] = wav_path
         result['wav_size'] = wav_size
@@ -1260,156 +1322,6 @@ def convert_file(input_path, output_path, opts, log=print, progress=None):
             result['wav_ok'] = ok
 
     return result
-
-
-# =============================================================================
-# Príkazový riadok
-# =============================================================================
-
-def build_arg_parser():
-    p = argparse.ArgumentParser(
-        prog="qros_generator",
-        description=f"{APP_NAME} v{APP_VERSION} - XEX/COM/OBX -> QROS/EMO CAS a WAV. "
-                    "Bez argumentov sa spustí grafické rozhranie.")
-    p.add_argument('input', nargs='*',
-                   help="vstupné súbory XEX/COM/OBX (viac súborov = dávka)")
-    p.add_argument('-o', '--output',
-                   help="výstupný CAS (len pri jednom vstupnom súbore)")
-    p.add_argument('-n', '--name',
-                   help=f"názov na páske (max {QROS_NAME_LENGTH} znakov)")
-    p.add_argument('-b', '--baud', type=int, default=QROS_DEFAULT_BAUD,
-                   help=f"prenosová rýchlosť (predvolene {QROS_DEFAULT_BAUD})")
-    p.add_argument('-w', '--wav', action='store_true',
-                   help="vygenerovať aj WAV")
-    p.add_argument('--wav-only', action='store_true',
-                   help="vygenerovať len WAV (bez CAS)")
-    p.add_argument('--rate', type=int, default=WAV_SAMPLE_RATE,
-                   help=f"vzorkovanie WAV v Hz (predvolene {WAV_SAMPLE_RATE})")
-    p.add_argument('--volume', type=int, default=61,
-                   help="hlasitosť WAV v %% z rozsahu 16-bit (predvolene 61)")
-    p.add_argument('--invert', action='store_true',
-                   help="invertovaná polarita WAV signálu")
-    p.add_argument('--blank', action='store_true',
-                   help="pridať úvodný nastavovací blok ($FF)")
-    p.add_argument('--boot', action='store_true',
-                   help="bootovacia páska: pred dáta sa vloží zavádzač "
-                        "(v emulátore stačí START pri zapnutí)")
-    p.add_argument('--rename', metavar='NAZOV',
-                   help="prepísať názov v hotovom CAS súbore a skončiť")
-    p.add_argument('--no-verify', action='store_true',
-                   help="preskočiť spätné overenie výstupu")
-    p.add_argument('--verify-wav', action='store_true',
-                   help="overiť aj WAV spätným dekódovaním (pomalšie)")
-    p.add_argument('--info', action='store_true',
-                   help="len vypísať analýzu vstupu, nekonvertovať")
-    p.add_argument('-V', '--version', action='version',
-                   version=f"{APP_NAME} {APP_VERSION}")
-    return p
-
-
-def _prepare_console():
-    """
-    Windows konzola beží v cp1250 — znaky ako '→' by zhodili výpis
-    na UnicodeEncodeError. Nahradíme ich namiesto pádu.
-    """
-    for stream in (sys.stdout, sys.stderr):
-        try:
-            stream.reconfigure(errors='replace')
-        except (AttributeError, ValueError):
-            pass
-
-
-def cli_log(msg, tag=None):
-    prefix = {'err': "CHYBA: ", 'warn': "POZOR: "}.get(tag, "")
-    stream = sys.stderr if tag == 'err' else sys.stdout
-    print(prefix + msg, file=stream)
-
-
-def print_xex_info(xex):
-    print(f"Súbor:    {xex.filename} ({format_size(xex.size)})")
-    print(f"Segmenty: {len(xex.segments)}")
-    for seg in xex.segments:
-        print(f"   {seg}")
-    if xex.run_address is not None:
-        print(f"RUN:      ${xex.run_address:04X}")
-    for addr in xex.init_addresses:
-        print(f"INIT:     ${addr:04X}")
-    for w in xex.warnings:
-        cli_log(w, 'warn')
-    plan = qros_plan(xex.size)
-    print(f"Bloky:    {plan['blocks_complete']} úplných + "
-          f"{plan['blocks_partial']} neúplných + EOF "
-          f"({plan['records']} záznamov)")
-    for baud, note in QROS_BAUD_CHOICES:
-        dur = qros_tape_duration(xex.size, baud)
-        print(f"  {baud:>5} baud -> {format_duration(dur):>6}  ({note})")
-
-
-def cli_rename(args):
-    """Prepíše názov v hotových CAS obrazoch (pásky z iných generátorov)."""
-    failed = 0
-    for path in args.input:
-        try:
-            with open(path, 'rb') as f:
-                data = f.read()
-            new_data, changed = rename_cas(data, args.rename)
-            if not changed:
-                cli_log(f"{os.path.basename(path)}: nenašiel sa hlavičkový blok",
-                        'warn')
-            out = args.output or path
-            with open(out, 'wb') as f:
-                f.write(new_data)
-            name_bytes, truncated = to_atascii(args.rename)
-            shown = name_bytes.decode('latin1').rstrip()
-            print(f"{os.path.basename(out)}: názov na páske = {shown!r} "
-                  f"({changed} hlavičiek)")
-            if truncated:
-                cli_log(f"názov skrátený na {QROS_NAME_LENGTH} znakov", 'warn')
-        except Exception as e:
-            cli_log(f"{os.path.basename(path)}: {e}", 'err')
-            failed += 1
-    return 1 if failed else 0
-
-
-def main_cli(argv):
-    _prepare_console()
-    args = build_arg_parser().parse_args(argv)
-
-    if not args.input:
-        return None                     # spustí sa GUI
-
-    if args.output and len(args.input) > 1:
-        cli_log("--output sa dá použiť len s jedným vstupným súborom", 'err')
-        return 2
-
-    if args.rename:
-        return cli_rename(args)
-
-    amplitude = int(32767 * max(1, min(100, args.volume)) / 100)
-    opts = ConversionOptions(
-        baudrate=args.baud, make_wav=args.wav, wav_only=args.wav_only,
-        sample_rate=args.rate, amplitude=amplitude, invert=args.invert,
-        leading_blank=args.blank, verify=not args.no_verify,
-        verify_wav_data=args.verify_wav, tape_name=args.name,
-        boot=args.boot)
-
-    failed = 0
-    for path in args.input:
-        try:
-            if args.info:
-                print_xex_info(XEXFile(path))
-                print()
-                continue
-            out = args.output or os.path.splitext(path)[0] + ".cas"
-            print(f"-- {os.path.basename(path)}")
-            result = convert_file(path, out, opts, log=cli_log)
-            if result.get('cas_ok') is False or result.get('wav_ok') is False:
-                failed += 1
-        except Exception as e:
-            cli_log(f"{os.path.basename(path)}: {e}", 'err')
-            failed += 1
-
-    return 1 if failed else 0
 
 
 # =============================================================================
@@ -1446,6 +1358,7 @@ class XEX2CASApp:
     def __init__(self):
         self.root = tk.Tk()
         self.root.title(f"{APP_NAME} v{APP_VERSION}")
+        self._auto_output = ""           # posledný automaticky navrhnutý výstup
         self.root.configure(bg=COLORS['bg'])
         self.root.resizable(True, True)
 
@@ -1602,7 +1515,7 @@ class XEX2CASApp:
             values=[str(b) for b, _ in QROS_BAUD_CHOICES],
             state='readonly', width=10, font=("Segoe UI", 9))
         baud_combo.grid(row=1, column=1, sticky=tk.W, pady=3)
-        baud_combo.bind('<<ComboboxSelected>>', lambda e: self._update_estimate())
+        baud_combo.bind('<<ComboboxSelected>>', self._baud_changed)
         self._make_label(grid,
                          f"baud  ({QROS_BAUD_6595}=empirická, "
                          f"{POKEY_EXACT_6600_PAL}=POKEY PAL, "
@@ -1610,14 +1523,27 @@ class XEX2CASApp:
                          size=8, color=COLORS['text2']).grid(
             row=1, column=2, sticky=tk.W, padx=8, pady=3)
 
+        # Medzera medzi blokmi
+        self._make_label(grid, "Medzery medzi blokmi:", size=9).grid(
+            row=2, column=0, sticky=tk.W, padx=(0, 8), pady=3)
+        self.var_gap = tk.StringVar(value=str(QROS_IRG_DATA))
+        gap_combo = ttk.Combobox(
+            grid, textvariable=self.var_gap,
+            values=[str(QROS_IRG_DATA), str(FAST_IRG_DATA)],
+            state='readonly', width=10, font=("Segoe UI", 9))
+        gap_combo.grid(row=2, column=1, sticky=tk.W, pady=3)
+        gap_combo.bind('<<ComboboxSelected>>', self._baud_changed)
+        self._make_label(grid, "ms", size=8, color=COLORS['text2']).grid(
+            row=2, column=2, sticky=tk.W, padx=8, pady=3)
+
         # WAV
         self.var_wav = tk.BooleanVar(value=False)
         self._make_check(grid, "Generovať aj WAV", self.var_wav,
                          self._update_estimate).grid(
-            row=2, column=0, columnspan=2, sticky=tk.W, pady=3)
+            row=3, column=0, columnspan=2, sticky=tk.W, pady=3)
 
         wav_row = tk.Frame(grid, bg=COLORS['bg2'])
-        wav_row.grid(row=2, column=2, sticky=tk.W, padx=8, pady=3)
+        wav_row.grid(row=3, column=2, sticky=tk.W, padx=8, pady=3)
         self._make_label(wav_row, "vzorkovanie", size=8,
                          color=COLORS['text2']).pack(side=tk.LEFT)
         self.var_rate = tk.StringVar(value=str(WAV_SAMPLE_RATE))
@@ -1639,27 +1565,18 @@ class XEX2CASApp:
         # Invertovaná polarita
         self.var_invert = tk.BooleanVar(value=False)
         self._make_check(grid, "Invertovaná polarita WAV", self.var_invert).grid(
-            row=3, column=0, columnspan=2, sticky=tk.W, pady=3)
+            row=4, column=0, columnspan=2, sticky=tk.W, pady=3)
         self._make_label(grid, "(prehodí úrovne signálu — skúsiť pri chybách čítania)",
                          size=8, color=COLORS['text2']).grid(
-            row=3, column=2, sticky=tk.W, padx=8, pady=3)
+            row=4, column=2, sticky=tk.W, padx=8, pady=3)
 
         # Overenie
         self.var_verify = tk.BooleanVar(value=True)
         self._make_check(grid, "Overiť výstup po konverzii", self.var_verify).grid(
-            row=4, column=0, columnspan=2, sticky=tk.W, pady=3)
+            row=5, column=0, columnspan=2, sticky=tk.W, pady=3)
         self.var_verify_wav = tk.BooleanVar(value=False)
         self._make_check(grid, "aj spätné dekódovanie WAV (pomalé)",
                          self.var_verify_wav).grid(
-            row=4, column=2, sticky=tk.W, padx=8, pady=3)
-
-        # Nastavovací blok
-        self.var_blank = tk.BooleanVar(value=False)
-        self._make_check(grid, "Úvodný nastavovací blok ($FF)",
-                         self.var_blank, self._update_estimate).grid(
-            row=5, column=0, columnspan=2, sticky=tk.W, pady=3)
-        self._make_label(grid, "(referenčné pásky ho nemajú — zapnúť len pri potrebe)",
-                         size=8, color=COLORS['text2']).grid(
             row=5, column=2, sticky=tk.W, padx=8, pady=3)
 
         # Odhad
@@ -1823,6 +1740,10 @@ class XEX2CASApp:
         line("  ...")
         line(f"  IRG {QROS_IRG_DATA} ms    →  koncový blok ($FE)")
         line("")
+        line(f"  Medzery {FAST_IRG_DATA} ms:", 'bold')
+        line(f"  IRG {FAST_IRG_HEADER} ms pred prvou hlavičkou, potom {FAST_IRG_DATA} ms,")
+        line(f"  po bloku s INIT {FAST_IRG_INIT} ms. Poradie blokov je to isté.")
+        line("")
         line("  Overené proti referenčným páskam — generátor vytvára", 'ok')
         line("  bit-for-bit zhodný obraz.", 'ok')
 
@@ -1913,10 +1834,22 @@ class XEX2CASApp:
 
         h1(f"{APP_NAME} - Changelog")
 
+        h2("v0.8 — 2026-12-23")
+        line(f"  - Medzery medzi blokmi: {QROS_IRG_DATA} ms alebo {FAST_IRG_DATA} ms.")
+        line(f"    Súbor má na konci názvu {FAST_IRG_DATA}ms: hra_{QROS_BAUD_6595}_{FAST_IRG_DATA}ms.cas.")
+        line(f"  - Nová rýchlosť {QROS_BAUD_9638} (presný POKEY delič 85).")
+        line(f"  - Kontrola CAS berie medzery od {QROS_IRG_MIN} ms.")
+        line("  - Zrušené: úvodný nastavovací blok ($FF) a príkazový riadok.")
+
+        h2("v0.7 — 2026-10-13")
+        line("  - Výstupný CAS (a WAV) sa predvolene ukladá so zvolenou")
+        line("    rýchlosťou v názve: hra.xex -> hra_6595.cas. Pri zmene")
+        line("    rýchlosti sa predvolený názov prepíše; ručne zadaný ostane.")
+
         h2("v0.6 — 2026-10-12")
         line("  - \"Skontrolovať CAS...\" už neodmieta pásky z iných generátorov")
         line("    pre iné medzery (IRG) — loader ich číta. Chybou je len medzera")
-        line(f"    pod {QROS_IRG_MIN} ms alebo nad {QROS_IRG_MAX} ms; medzery sa vypíšu.")
+        line(f"    pod 6 ms alebo nad {QROS_IRG_MAX} ms; medzery sa vypíšu.")
         line("  - Okno sa otvorí také veľké, aké si obsah pýta - pri DPI škálovaní")
         line("    Windows bol panel LOG odrezaný a výsledky sa nezobrazili.")
         line("  - Tlačidlo \"Analyzovať XEX\" zrušené: analýza beží sama po výbere")
@@ -2025,10 +1958,10 @@ class XEX2CASApp:
             sample_rate=int(self.var_rate.get()),
             amplitude=int(32767 * volume / 100),
             invert=self.var_invert.get(),
-            leading_blank=self.var_blank.get(),
             verify=self.var_verify.get(),
             verify_wav_data=self.var_verify_wav.get(),
-            tape_name=self.var_name.get().strip() or None)
+            tape_name=self.var_name.get().strip() or None,
+            fast=self._is_fast())
 
     def _update_estimate(self, *_args):
         """Prepočíta odhad dĺžky pásky a veľkosti výstupu."""
@@ -2040,8 +1973,9 @@ class XEX2CASApp:
         except (ValueError, tk.TclError):
             return
         size = self.xex.size
-        plan = qros_plan(size, opts.leading_blank)
-        dur = qros_tape_duration(size, opts.baudrate, opts.leading_blank)
+        plan = qros_plan(size)
+        dur = (fast_tape_duration(self.xex.raw, opts.baudrate) if opts.fast else
+               qros_tape_duration(size, opts.baudrate))
         text = (f"{plan['records']} záznamov "
                 f"({plan['blocks_complete']} úplných + "
                 f"{plan['blocks_partial']} neúplných + EOF), "
@@ -2064,9 +1998,29 @@ class XEX2CASApp:
             ])
         if path:
             self.var_input.set(path)            # analýzu spustí _input_changed
-            self.var_output.set(os.path.splitext(path)[0] + ".cas")
+            self._set_auto_output(path)
             fname = os.path.splitext(os.path.basename(path))[0]
             self.var_name.set(fname[:QROS_NAME_LENGTH])
+
+    def _set_auto_output(self, input_path):
+        """Nastaví predvolený výstup <vstup>_<baud>.cas a zapamätá si ho,
+        aby sa pri zmene rýchlosti dal prepísať bez zásahu do ručne
+        zadanej cesty."""
+        self._auto_output = default_output_path(input_path,
+                                                int(self.var_qros_baud.get()),
+                                                self._is_fast())
+        self.var_output.set(self._auto_output)
+
+    def _baud_changed(self, *_args):
+        """Zmena rýchlosti alebo medzier: prepočíta odhad a — ak výstup ešte nikto ručne
+        neupravil — premenuje ho podľa novej rýchlosti."""
+        input_path = self.var_input.get().strip()
+        if input_path and self.var_output.get().strip() == self._auto_output:
+            self._set_auto_output(input_path)
+        self._update_estimate()
+
+    def _is_fast(self):
+        return self.var_gap.get() == str(FAST_IRG_DATA)
 
     def _browse_output(self):
         """Dialóg na uloženie výstupného CAS súboru."""
@@ -2083,6 +2037,8 @@ class XEX2CASApp:
         súbor sa hneď analyzuje. Rozpísaná cesta nič nehlási."""
         path = self.var_input.get().strip()
         if os.path.isfile(path) and (self.xex is None or self.xex.filename != path):
+            if self.var_output.get().strip() in ("", self._auto_output):
+                self._set_auto_output(path)
             self._do_analyze()
 
     def _do_analyze(self):
@@ -2194,7 +2150,7 @@ class XEX2CASApp:
         for input_path, _out in jobs:
             try:
                 size = os.path.getsize(input_path)
-                records = qros_plan(size, opts.leading_blank)['records']
+                records = qros_plan(size)['records']
                 total_records += records * (2 if opts.make_wav else 1)
             except OSError:
                 pass
@@ -2300,7 +2256,7 @@ class XEX2CASApp:
 
         opts = self._current_options()
         opts.tape_name = None            # každý súbor si nesie vlastný názov
-        jobs = [(p, os.path.splitext(p)[0] + ".cas") for p in paths]
+        jobs = [(p, default_output_path(p, opts.baudrate, opts.fast)) for p in paths]
 
         self._log_clear()
         self._log(f"Dávková konverzia: {len(jobs)} súborov", 'info')
@@ -2316,13 +2272,9 @@ class XEX2CASApp:
 # =============================================================================
 
 def main():
-    code = main_cli(sys.argv[1:])
-    if code is not None:
-        return code
     if not HAVE_TK:
-        cli_log("tkinter nie je dostupné — použite príkazový riadok "
-                "(qros_generator-v0.6.py --help)", 'err')
-        return 2
+        print("Chýba tkinter, okno sa nedá otvoriť.")
+        return 1
     XEX2CASApp().run()
     return 0
 
